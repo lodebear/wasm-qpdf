@@ -58,6 +58,7 @@ AcroForm::invalidateCache()
     fields_.clear();
     annotation_to_field_.clear();
     bad_fields_.clear();
+    unnamed_fields_.clear();
     name_to_fields_.clear();
 }
 
@@ -379,7 +380,7 @@ AcroForm::analyze()
 bool
 AcroForm::traverseField(QPDFObjectHandle field, QPDFObjectHandle const& parent, int depth)
 {
-    if (depth > 100) {
+    if (std::cmp_greater(depth, FormNode::max_depth)) {
         // Arbitrarily cut off recursion at a fixed depth to avoid specially crafted files that
         // could cause stack overflow.
         return false;
@@ -401,6 +402,9 @@ AcroForm::traverseField(QPDFObjectHandle field, QPDFObjectHandle const& parent, 
         return false;
     }
     QPDFObjGen og(field.getObjGen());
+    if (unnamed_fields_.contains(og)) {
+        bad_fields_.insert(og);
+    }
     if (fields_.contains(og) || annotation_to_field_.contains(og) || bad_fields_.contains(og)) {
         field.warn("loop detected while traversing /AcroForm");
         return false;
@@ -436,6 +440,24 @@ AcroForm::traverseField(QPDFObjectHandle field, QPDFObjectHandle const& parent, 
         return true;
     }
 
+    if (depth == 0 && field.contains("/Parent")) {
+        // A field in /Fields is a root field and has no parent, but a file may also list a kid in
+        // /Fields; leave the /Parent of such a kid alone, since its name depends on it.
+        bool listed = false;
+        for (auto const& kid: Array(field["/Parent"]["/Kids"])) {
+            if (kid == field) {
+                listed = true;
+                break;
+            }
+        }
+        if (!listed) {
+            field.warn(
+                "encountered a top-level field with an invalid /Parent entry while traversing "
+                "/AcroForm; removing /Parent");
+            field.erase("/Parent");
+        }
+    }
+
     if (depth != 0 && field["/Parent"] != parent) {
         for (auto const& kid: Array(field["/Parent"]["/Kids"])) {
             if (kid == field) {
@@ -459,9 +481,17 @@ AcroForm::traverseField(QPDFObjectHandle field, QPDFObjectHandle const& parent, 
             // We might be updating after a name change, so remove any old information
             name_to_fields_[old->second.name].erase(og);
         }
-        std::string name = node.fully_qualified_name();
+        bool truncated = false;
+        std::string name = node.fully_qualified_name(&truncated);
+        if (truncated) {
+            field.warn(
+                "fully qualified name of form field is longer than " +
+                std::to_string(FormNode::max_name_length) + " bytes; using a truncated name");
+        }
         fields_[og].name = name;
         name_to_fields_[name].insert(og);
+    } else if (!is_annotation) {
+        unnamed_fields_.insert(og);
     }
 
     for (auto const& kid: node.Kids()) {
@@ -1085,8 +1115,8 @@ AcroForm::transformAnnotations(
 
     QPDFObjGen::set added_new_fields;
     for (auto annot: old_annots) {
-        if (annot.isStream()) {
-            annot.warn("ignoring annotation that's a stream");
+        if (!annot.isDictionary()) {
+            annot.warn("ignoring annotation that is not a dictionary");
             continue;
         }
         auto [top_field, have_field, have_parent] = transform_annotation(annot);
@@ -1180,8 +1210,17 @@ AcroForm::fixCopiedAnnotations(
     AcroForm& from_afdh,
     std::set<QPDFObjGen>* added_fields)
 {
-    auto const& old_annots = from_page.getKey("/Annots");
-    if (old_annots.empty() || !old_annots.isArray()) {
+    auto const& old_annots = from_page["/Annots"];
+    if (!old_annots) {
+        return;
+    }
+    if (!old_annots.isArray()) {
+        from_page.warn("removing non-array /Annots");
+        from_page.erase("/Annots");
+        return;
+    }
+    if (old_annots.empty()) {
+        from_page.erase("/Annots");
         return;
     }
 
@@ -1198,7 +1237,7 @@ AcroForm::fixCopiedAnnotations(
         &from_afdh,
         &to_page);
 
-    to_page.replaceKey("/Annots", QPDFObjectHandle::newArray(new_annots));
+    to_page.replace("/Annots", Array(std::move(new_annots)));
     addAndRenameFormFields(new_fields);
     if (added_fields) {
         for (auto const& f: new_fields) {

@@ -325,6 +325,7 @@ namespace qpdf::impl
         std::map<QPDFObjGen, QPDFFormFieldObjectHelper> annotation_to_field_;
         std::map<std::string, std::set<QPDFObjGen>> name_to_fields_;
         std::set<QPDFObjGen> bad_fields_;
+        std::set<QPDFObjGen> unnamed_fields_;
         bool cache_valid_{false};
 
     }; // class Acroform
@@ -356,6 +357,15 @@ namespace qpdf::impl
             BaseDictionary(std::move(oh))
         {
         }
+
+        /// @brief The greatest depth of a field below its root field that qpdf processes.
+        static constexpr size_t max_depth{100};
+
+        /// @brief The length in UTF-8 bytes of the longest fully qualified name qpdf reports.
+        ///
+        /// A longer name is replaced by its truncated form; see fully_qualified_name.
+        static constexpr size_t max_name_length{4096};
+        qpdf_static_expect(max_name_length >= 100, "a truncated name must have room for both ends");
 
         // Widget and annotation attributes
 
@@ -510,8 +520,15 @@ namespace qpdf::impl
         /// If the field has no parent hierarchy, the result will simply be the /T attribute of the
         /// current field. In cases of potential circular references, loop detection is applied.
         ///
+        /// A name longer than max_name_length is replaced by its truncated form: its beginning,
+        /// then "-qpdf-truncated-", then its end, each end a third of max_name_length or a little
+        /// less. To bound the work, a name whose /T values, with the periods between them and
+        /// without byte order marks, total more than twice max_name_length bytes is treated as too
+        /// long without being converted in full.
+        ///
+        /// @param truncated If provided, set to whether the name was truncated.
         /// @return A string representing the fully qualified name of the field.
-        std::string fully_qualified_name() const;
+        std::string fully_qualified_name(bool* truncated = nullptr) const;
 
         /// @brief Retrieves the partial name (/T attribute) of the form field.
         ///
