@@ -13,9 +13,17 @@ programmatic or command-line-based manipulation of PDF files.
 The [qpdf manual](https://qpdf.readthedocs.io) is hosted online at https://qpdf.readthedocs.io. The project website
 is https://qpdf.sourceforge.io. The source code repository is hosted at GitHub: https://github.com/qpdf/qpdf.
 
+# macOS Binaries
+
+Starting with version 12.4.2, macOS binaries are available for download in the [releases](https://github.com/qpdf/qpdf/releases) area. These are not signed with an Apple Developer ID or notarized, so you will have to remove the quarantine attribute that macOS adds to downloaded files. The easiest way to do this is to run this in the directory where you unzipped the Mac binaries:
+
+```
+xattr -r -d com.apple.quarantine bin lib
+```
+
 # Verifying Distributions
 
-Official qpdf releases are signed using [cosign](https://docs.sigstore.dev/quickstart/quickstart-cosign/). Each release includes a `sha256` file containing sha256 checksums of all the release files. To verify a release, use `cosign verify-blob`. Example:
+Official qpdf releases are signed using [cosign](https://docs.sigstore.dev/quickstart/quickstart-cosign/). Each release includes a `sha256` file containing sha256 checksums of all the release files. To verify a release, use `sha256sum file`, or similar, to generate the checksum of the file you want to verify and check to make sure it matches what's in the sha256 file. You can verify the sha256 file itself with gpg or with `cosign verify-blob`. Example:
 
 ```
 cosign verify-blob qpdf-x.y.z.sha256 --bundle qpdf-x.y.z.sha256.sigstore \
@@ -28,7 +36,7 @@ The identity `signer-identity@qpdf.org` should be replaced with the name of the 
 * Jay Berkenbilt <ejb@ql.org>
 * Manfred Holger <m.holger@qpdf.org>
 
-qpdf versions prior to version 13 were also signed using Jay Berkenbilt's GPG key, which has fingerprint `C2C9 6B10 011F E009 E6D1  DF82 8A75 D109 9801 2C7E` and can be found at https://q.ql.org/pubkey.asc or downloaded from a public key server. Starting with qpdf 13, releases are signed only using cosign.
+You can also verify qpdf releases using Jay Berkenbilt's GPG key, which has fingerprint `C2C9 6B10 011F E009 E6D1  DF82 8A75 D109 9801 2C7E` and can be found at https://q.ql.org/pubkey.asc or downloaded from a public key server.
 
 # Copyright, License
 
@@ -150,7 +158,7 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
-Installation can be done with `cmake --install`. Packages can be made with `cpack`.
+Installation can be done with `cmake --install` (you may need to set the `LD_LIBRARY_PATH` variable in your `.bashrc` or similar, with a command such as `export LD_LIBRARY_PATH=/usr/local/lib64:$LD_LIBRARY_PATH`). Packages can be made with `cpack`.
 
 The tests use `qtest`, and the test driver is invoked by `ctest`. To see the real underlying tests,
 run `ctest --verbose` so that you can see `qtest`'s output. If you need to turn off qtest's color output,

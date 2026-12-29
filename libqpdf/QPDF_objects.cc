@@ -27,6 +27,14 @@ using namespace std::literals;
 using Objects = QPDF::Doc::Objects;
 using Parser = impl::Parser;
 
+namespace
+{
+    // Resolving an object can require resolving others, such as a stream's /Length, but only to a
+    // small depth in a valid file. This limit is a backstop against unbounded recursion through
+    // paths not otherwise rejected.
+    constexpr size_t max_resolve_depth = 100;
+} // namespace
+
 QPDFXRefEntry::QPDFXRefEntry() = default;
 
 QPDFXRefEntry::QPDFXRefEntry(int type, qpdf_offset_t field1, int field2) :
@@ -281,6 +289,12 @@ Objects::parse(char const* password)
         // QPDFs created from JSON have an empty xref table and no root object yet.
         throw damagedPDF("", -1, "unable to find page tree");
     }
+    if (m->cf.max_warnings()) {
+        if (m->pages.empty()) {
+            throw damagedPDF("", -1, "no pages found");
+        }
+        (void)m->cf.max_warnings(0);
+    }
 }
 
 void
@@ -357,12 +371,18 @@ Objects::reconstruct_xref(QPDFExc& e, bool found_startxref)
             auto t2 = m->objects.readToken(*m->file, MAX_LEN);
             if (t2.isInteger() && m->objects.readToken(*m->file, MAX_LEN).isWord("obj")) {
                 int obj = QUtil::string_to_int(t1.getValue().c_str());
-                int gen = QUtil::string_to_int(t2.getValue().c_str());
-                if (obj <= m->xref_table_max_id) {
-                    found_objects.emplace_back(obj, gen, token_start);
-                } else {
-                    warn(damagedPDF(
-                        "", -1, "ignoring object with impossibly large id " + std::to_string(obj)));
+                if (obj > 0) {
+                    int gen = QUtil::string_to_int(t2.getValue().c_str());
+                    if (0 <= gen && gen < 65535) {
+                        if (obj <= m->xref_table_max_id) {
+                            found_objects.emplace_back(obj, gen, token_start);
+                        } else {
+                            warn(damagedPDF(
+                                "",
+                                -1,
+                                "ignoring object with impossibly large id " + std::to_string(obj)));
+                        }
+                    }
                 }
             }
             m->file->seek(pos, SEEK_SET);
@@ -1304,7 +1324,8 @@ Objects::readObject(std::string const& description, QPDFObjGen og)
     qpdf_offset_t offset = m->file->tell();
 
     StringDecrypter decrypter{&qpdf, og};
-    StringDecrypter* decrypter_ptr = m->encp->encrypted ? &decrypter : nullptr;
+    StringDecrypter* decrypter_ptr =
+        m->encp->encrypted && m->encp->key_known ? &decrypter : nullptr;
     auto object = Parser::parse(
         *m->file,
         m->last_object_description,
@@ -1317,6 +1338,11 @@ Objects::readObject(std::string const& description, QPDFObjGen og)
     }
     auto token = readToken(*m->file);
     if (object.isDictionary() && token.isWord("stream")) {
+        if (og == m->stream_length_og) {
+            // Reading this stream would mean resolving its own /Length first, so a chain of such
+            // streams could recurse without bound. A stream can't be a valid /Length anyway.
+            throw damagedPDF(offset, "object is a stream but is used as another stream's /Length");
+        }
         readStream(object, og, offset);
         token = readToken(*m->file);
     }
@@ -1339,8 +1365,23 @@ Objects::readStream(QPDFObjectHandle& object, QPDFObjGen og, qpdf_offset_t offse
 
     try {
         auto length_obj = object.getKey("/Length");
+        bool is_integer;
+        {
+            // Resolving /Length must not read a stream as the length object. See readObject.
+            struct Restore
+            {
+                QPDFObjGen& og;
+                QPDFObjGen saved;
+                ~Restore()
+                {
+                    og = saved;
+                }
+            } restore{m->stream_length_og, m->stream_length_og};
+            m->stream_length_og = length_obj.indirect() ? length_obj.id_gen() : QPDFObjGen();
+            is_integer = length_obj.isInteger();
+        }
 
-        if (!length_obj.isInteger()) {
+        if (!is_integer) {
             if (length_obj.null()) {
                 throw damagedPDF(offset, "stream dictionary lacks /Length key");
             }
@@ -1507,8 +1548,11 @@ Objects::read_object_start(qpdf_offset_t offset)
     }
     int objid = QUtil::string_to_int(tobjid.getValue().c_str());
     int generation = QUtil::string_to_int(tgen.getValue().c_str());
-    if (objid == 0) {
-        throw damagedPDF(offset, "object with ID 0");
+    if (objid <= 0 || objid >= m->xref_table_max_id || generation < 0 || generation >= 65535) {
+        throw damagedPDF(
+            offset,
+            "object " + std::to_string(objid) + " " + std::to_string(generation) +
+                " has an invalid or impossibly large ID or generation");
     }
     return {objid, generation};
 }
@@ -1567,7 +1611,9 @@ Objects::readObjectAtOffset(
         return;
     }
 
-    if (auto oh = readObject(description, og)) {
+    // If og differs from exp_og (see above), it may already be resolved and in use. Replacing a
+    // resolved object would free its value under its users.
+    if (auto oh = readObject(description, og); oh && isUnresolved(og)) {
         // Determine the end offset of this object before and after white space.  We use these
         // numbers to validate linearization hint tables.  Offsets and lengths of objects may imply
         // the end of an object to be anywhere between these values.
@@ -1668,6 +1714,9 @@ Objects::resolve(QPDFObjGen og)
     if (m->xref_table.contains(og)) {
         QPDFXRefEntry const& entry = m->xref_table[og];
         try {
+            util::no_ci_rt_error_if(
+                m->resolving.size() > max_resolve_depth,
+                "too many nested objects needed to resolve object " + og.unparse(' '));
             switch (entry.getType()) {
             case 1:
                 // Object stored in cache by readObjectAtOffset
@@ -1675,6 +1724,15 @@ Objects::resolve(QPDFObjGen og)
                 break;
 
             case 2:
+                if (m->in_resolve_object_stream) {
+                    // Allowing this would permit a chain of object streams, each needing the next
+                    // to be read, to recurse without bound.
+                    throw damagedPDF(
+                        "",
+                        -1,
+                        ("object " + og.unparse(' ') +
+                         " is in an object stream and is needed to read another object stream"));
+                }
                 resolveObjectsInStream(entry.getObjStreamNumber());
                 break;
 
@@ -1718,6 +1776,23 @@ Objects::resolveObjectsInStream(int obj_stream_number)
         return;
     }
     m->resolved_object_streams.insert(obj_stream_number);
+
+    // Objects resolved while reading an object stream, such as its /Length or /DecodeParms, must
+    // not themselves be in an object stream. See resolve.
+    struct Guard
+    {
+        Guard(bool& flag) :
+            flag(flag)
+        {
+            flag = true;
+        }
+        ~Guard()
+        {
+            flag = false;
+        }
+        bool& flag;
+    } guard(m->in_resolve_object_stream);
+
     // Force resolution of object stream
     Stream obj_stream = qpdf.getObject(obj_stream_number, 0);
     if (!obj_stream) {
@@ -1828,12 +1903,19 @@ Objects::resolveObjectsInStream(int obj_stream_number)
     // To avoid having to read the object stream multiple times, store all objects that would be
     // found here in the cache.  Remember that some objects stored here might have been overridden
     // by new objects appended to the file, so it is necessary to recheck the xref table and only
-    // cache what would actually be resolved here.
+    // cache what would actually be resolved here. Also leave alone objects that were replaced
+    // (with replaceObject, e.g. by --update-from-json) before this object stream was read, or the
+    // replacement would be silently lost. Objects being resolved are still filled: resolve may
+    // have set them to null after detecting a loop.
     for (auto const& [obj_id, obj_offset, obj_size]: offsets) {
         QPDFObjGen og(obj_id, 0);
         auto entry = m->xref_table.find(og);
         if (entry != m->xref_table.end() && entry->second.getType() == 2 &&
             entry->second.getObjStreamNumber() == obj_stream_number) {
+            if (!isUnresolved(og) && !m->resolving.contains(og)) {
+                QTC::TC("qpdf", "QPDF not caching replaced objstm object");
+                continue;
+            }
             is::OffsetBuffer in("", {b_start + obj_offset, obj_size}, obj_offset);
             if (auto oh = Parser::parse(in, obj_stream_number, obj_id, m->tokenizer, qpdf)) {
                 updateCache(og, oh.obj_sp(), end_before_space, end_after_space);
@@ -1862,6 +1944,10 @@ Objects::updateCache(
     object->setObjGen(&qpdf, og);
     if (isCached(og)) {
         auto& cache = m->obj_cache[og];
+        // Only replaceObject (destroy == false) may replace a resolved object. Reading one in its
+        // place would free its value under its users. Objects being resolved are excepted: resolve
+        // may have set them to null after detecting a loop.
+        qpdf_expect(!destroy || cache.object->isUnresolved() || m->resolving.contains(og));
         object->move_to(cache.object, destroy);
         cache.end_before_space = end_before_space;
         cache.end_after_space = end_after_space;

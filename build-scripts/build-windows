@@ -1,14 +1,27 @@
 #!/bin/bash
 set -ex
 cd $(dirname $0)/..
-wordsize=$1
+arch=$1
 tool=$2
+
+case $arch in
+    x86) wordsize=32 ;;
+    x64|arm64) wordsize=64 ;;
+    *)
+        echo 1>&2 "Usage: $(basename $0) {x86|x64|arm64} {msvc|mingw}"
+        exit 2
+        ;;
+esac
 
 declare -a cmake_xargs
 declare -a ctest_xargs
 config=Release
 if [[ $tool == mingw ]]; then
-    pacman -Sy --noconfirm make base-devel tar zip unzip
+    if [[ $arch == arm64 ]]; then
+        echo 1>&2 "mingw is not supported for arm64"
+        exit 2
+    fi
+    pacman -Sy --noconfirm make base-devel tar zip perl
     if [ ! -x /c/msys64/mingw$wordsize/bin/g++.exe ]; then
         if [[ $wordsize == 64 ]]; then
             pacman -Sy --noconfirm mingw-w64-x86_64-toolchain
@@ -16,7 +29,7 @@ if [[ $tool == mingw ]]; then
             pacman -Sy --noconfirm mingw-w64-i686-toolchain
         fi
     fi
-    PATH="/c/msys64/mingw$wordsize/bin:$PATH"
+    PATH="/c/msys64/mingw$wordsize/bin:/c/msys64/mingw$wordsize/usr/bin:$PATH"
     cmake_xargs=(-- -k)
     g++ -v
 elif [[ $tool == msvc ]]; then
@@ -26,8 +39,10 @@ elif [[ $tool == msvc ]]; then
 fi
 
 mkdir build distribution
-unzip doc.zip
-unzip qpdf-external-libs-bin.zip
+# Use Windows' own tar, which can read zip files. This avoids a dependency on unzip.
+win_tar=$(cygpath "$SYSTEMROOT")/System32/tar.exe
+"$win_tar" -xf doc.zip
+"$win_tar" -xf vcpkg.zip
 
 cd build
 ../cmake-win $tool ci $config

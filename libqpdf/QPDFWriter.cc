@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <concepts>
 #include <cstdlib>
+#include <exception>
 #include <stdexcept>
 #include <tuple>
 
@@ -32,7 +33,7 @@ using Config = Writer::Config;
 
 QPDFWriter::ProgressReporter::~ProgressReporter() // NOLINT (modernize-use-equals-default)
 {
-    // Must be explicit and not inline -- see QPDF_DLL_CLASS in README-maintainer
+    // Must be explicit and not inline -- see QPDF_DLL_CLASS in CONTRIBUTING.md
 }
 
 QPDFWriter::FunctionProgressReporter::FunctionProgressReporter(std::function<void(int)> handler) :
@@ -43,7 +44,7 @@ QPDFWriter::FunctionProgressReporter::FunctionProgressReporter(std::function<voi
 QPDFWriter::FunctionProgressReporter::~FunctionProgressReporter() // NOLINT
                                                                   // (modernize-use-equals-default)
 {
-    // Must be explicit and not inline -- see QPDF_DLL_CLASS in README-maintainer
+    // Must be explicit and not inline -- see QPDF_DLL_CLASS in CONTRIBUTING.md
 }
 
 void
@@ -215,13 +216,15 @@ namespace
 
       private:
         void
-        pop(unsigned long stack_id)
+        pop(unsigned long stack_id, bool finish = true)
         {
             if (!stack_id) {
                 return;
             }
             qpdf_assert_debug(stack.size() >= 2);
-            top->finish();
+            if (finish) {
+                top->finish();
+            }
             qpdf_assert_debug(stack.back().get() == top);
             // It used to be possible for this assertion to fail if writeLinearized exits by
             // exception when deterministic ID. There are no longer any cases in which two
@@ -248,7 +251,8 @@ namespace
 Pl_stack::Popper::~Popper()
 {
     if (stack) {
-        stack->pop(stack_id);
+        // Don't call finish() again while unwinding from a write error.
+        stack->pop(stack_id, std::uncaught_exceptions() == 0);
     }
 }
 
@@ -1560,9 +1564,10 @@ impl::Writer::will_filter_stream(QPDFObjectHandle stream, std::string* stream_da
             // make it worse if the original file used a better Flate algorithm, and we don't spend
             // time and CPU cycles uncompressing and recompressing stuff. This can be overridden
             // with setRecompressFlate(true).
-            Name Filter = stream_dict["/Filter"];
-            if (Filter && !cfg.recompress_flate() && !stream.isDataModified() &&
-                (Filter == "/FlateDecode" || Filter == "/Fl")) {
+            auto Filter = stream_dict["/Filter"];
+            Name filter_name = Filter.size() == 1 ? Filter[0] : QPDFObjectHandle();
+            if (filter_name && !cfg.recompress_flate() && !stream.isDataModified() &&
+                (filter_name == "/FlateDecode" || filter_name == "/Fl")) {
                 filter = false;
             }
         }
@@ -2045,12 +2050,10 @@ impl::Writer::writeObject(QPDFObjectHandle object, int object_stream_index)
 std::string
 impl::Writer::getOriginalID1()
 {
-    QPDFObjectHandle trailer = qpdf.getTrailer();
-    if (trailer.hasKey("/ID")) {
-        return trailer.getKey("/ID").getArrayItem(0).getStringValue();
-    } else {
-        return "";
+    if (String id0 = qpdf.getTrailer()["/ID"][0]) {
+        return id0;
     }
+    return "";
 }
 
 void
@@ -2354,6 +2357,13 @@ impl::Writer::doWriteSetup()
         }
     }
 
+    // SOURCE_DATE_EPOCH requests reproducible output, so use a deterministic ID when possible. If
+    // the ID has already been generated, such as when encryption parameters were copied before
+    // encryption was disabled for an older PDF version, it was generated from the fixed time.
+    if (util::source_date_epoch() && !encryption && id2.empty() && !cfg.static_id()) {
+        cfg.deterministic_id(true);
+    }
+
     if (cfg.qdf() || cfg.normalize_content()) {
         initializeSpecialStreams();
     }
@@ -2435,7 +2445,17 @@ impl::Writer::write()
 
     // Set up progress reporting. For linearized files, we write two passes. events_expected is an
     // approximation, but it's good enough for progress reporting, which is mostly a guess anyway.
-    events_expected = QIntC::to_int(qpdf.getObjectCount() * (cfg.linearize() ? 2 : 1));
+    // Count only objects that, when written, trigger an indicateProgress increment.
+    size_t in_stream_objs = 0;
+    for (auto const& kv: object_stream_to_objects) {
+        in_stream_objs += kv.second.size();
+    }
+    const size_t expected =
+        (qpdf.getObjectCount() - object_stream_to_objects.size() - in_stream_objs) *
+        (cfg.linearize() ? 2 : 1);
+    events_expected = std::max(
+        1,
+        util::fits<int>(expected) ? static_cast<int>(expected) : std::numeric_limits<int>::max());
 
     prepareFileForWrite();
 
@@ -2768,14 +2788,12 @@ impl::Writer::writeLinearized()
         }
     };
 
-    lin.optimize(obj, skip_stream_parameters);
-
     std::vector<QPDFObjectHandle> part4;
     std::vector<QPDFObjectHandle> part6;
     std::vector<QPDFObjectHandle> part7;
     std::vector<QPDFObjectHandle> part8;
     std::vector<QPDFObjectHandle> part9;
-    lin.parts(obj, part4, part6, part7, part8, part9);
+    lin.parts(obj, skip_stream_parameters, part4, part6, part7, part8, part9);
 
     // Object number sequence:
     //
@@ -3167,6 +3185,15 @@ impl::Writer::indicateProgress(bool decrement, bool finished)
                  : next_progress_report == 0
                  ? 0
                  : std::min(99, 1 + ((100 * events_seen) / events_expected)));
+        if (cfg.linearize()) {
+            // When linearizing, we register a separate progress reporter with the linearization
+            // engine and scale its progress to the first half of overall progress. This logic moves
+            // the writer's internal progress to the second half. The division is not really 50%,
+            // but this still results in a meaningful and relatively steady advancement of progress.
+            // Otherwise, progress reporting doesn't start until after the linearization
+            // computations are done.
+            percentage = 50 + percentage / 2;
+        }
         progress_reporter->reportProgress(percentage);
     }
     int increment = std::max(1, (events_expected / 100));
@@ -3179,6 +3206,17 @@ void
 QPDFWriter::registerProgressReporter(std::shared_ptr<ProgressReporter> pr)
 {
     m->progress_reporter = pr;
+    // When writing linearized files, linearization accounts for a significant fraction of the total
+    // time. Register a linearization progress callback, and then normalize its output to the first
+    // half of the overall progress. This is only used when we linearize. When linearizing,
+    // Writer::indicateProgress scales remaining progress to the second half.
+    m->lin.progress_callback([pr, last_reported = -1](int analysis_pct) mutable {
+        int p = analysis_pct / 2;
+        if (p != last_reported) {
+            pr->reportProgress(p);
+            last_reported = p;
+        }
+    });
 }
 
 void

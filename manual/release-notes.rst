@@ -1,5 +1,6 @@
 .. _ticket: https://issues.qpdf.org
 .. _shared null: https://wiki.qpdf.org/PDF-null-objects-vs-qpdf-null-objects
+.. _top-level README.md: https://github.com/qpdf/qpdf/blob/main/README.md
 
 .. _release-notes:
 
@@ -11,7 +12,302 @@ Prior to version 12, file :file:`ChangeLog` contained more detail.
 From version 12 onward, please consult version control history for
 more detail.
 
+.. cSpell:ignore substract qvhw
+
 .. x.y.z: not yet released
+
+12.4.4: December 20, 2026
+  - Bug fixes
+
+    - When reading with recovery disabled (:qpdf:ref:`--suppress-recovery` or
+      ``QPDF::setAttemptRecovery(false)``), don't let an object found at the wrong offset replace an
+      object that is already in use, preventing a use-after-free when reading a crafted file. This
+      bug was introduced in 12.3.0. This fixes a security vulnerability (GHSA-m6gh-7c39-8qc3).
+
+    - Prevent a stack overflow when reading a crafted file in which reading one stream requires
+      reading another, and so on, in a long chain. Reject an object stream whose dictionary or
+      filter parameters refer to an object that is itself stored in an object stream; the PDF
+      specification forbids this for the object stream's ``/Length``. Reject a stream's
+      ``/Length`` that refers to another stream. As a backstop, limit how deeply reading one object
+      may require reading others. This fixes a security vulnerability (GHSA-3v42-h8mj-8q3h).
+
+    - Reject an empty RC4 key, which crashed qpdf with the native and GnuTLS crypto providers when
+      reading a crafted encrypted file or using :qpdf:ref:`--password-is-hex-key` with an empty
+      key. This fixes a security vulnerability (GHSA-3pf6-p758-8f9x).
+
+    - Don't decrypt strings in objects that qpdf reads while setting up decryption, such as indirect
+      values in the encryption dictionary. The key isn't known yet at that point, so such strings
+      were decrypted with the wrong key, causing errors or garbage, including an incorrect owner
+      password check when ``/O`` was indirect. They are now read as they appear in the file.
+
+    - Bound the total number of objects in pages and in shared object groups in linearization hint
+      tables by the number of objects in the file, and reject a negative number of objects in a
+      page, preventing excessive CPU and memory use when checking or showing linearization of a
+      crafted file. This fixes a security vulnerability (GHSA-xp7q-h22f-3xq8).
+
+    - Stop looking for whitespace at the end of the file when checking the linearization parameter
+      ``/T``, preventing an infinite loop when checking or showing linearization of a crafted file
+      whose ``/T`` points at whitespace that ends the file. This fixes a security vulnerability
+      (GHSA-rqp2-c7cw-rpm7).
+
+    - Bound the number of shared object groups each page lists in the linearization page offset hint
+      table by the number of distinct group identifiers the table can express, preventing excessive
+      memory use when checking or showing linearization of a crafted file. This fixes a security
+      vulnerability (GHSA-47qh-g4mq-h42h).
+
+    - Follow a form field's ``/Parent`` entries no deeper than the depth to which form fields are
+      traversed, and replace a form field's fully qualified name that is longer than 4096 bytes with
+      a truncated form, with a warning, preventing excessive CPU and memory use when processing the
+      interactive form of a crafted file. The truncated form is the name's beginning, then
+      ``-qpdf-truncated-``, then its end. This fixes a security vulnerability (GHSA-5fxp-mr4w-mq79).
+
+    - Stop iterating over a name or number tree, with a warning, once a node is found to be reachable
+      through more than one parent, preventing CPU use exponential in the tree's depth when reading
+      embedded files, page labels or named destinations of a crafted file. This fixes a security
+      vulnerability (GHSA-qm2v-vcc2-w352).
+
+    - With :qpdf:ref:`--replace-input`, create the temporary output file exclusively, under a name
+      that includes random characters, so that a symbolic link planted at its name in the input file's
+      directory can't make qpdf overwrite another file. This fixes a security vulnerability
+      (GHSA-944v-4qhg-2g4m).
+
+    - Report a usage error when ``.`` is given as a file in :qpdf:ref:`--pages` together with
+      :qpdf:ref:`--empty`, since there is no primary input file for it to refer to. Previously, qpdf
+      crashed if a page range was given for ``.`` and silently selected no pages otherwise.
+
+    - When processing an interactive form, remove, with a warning, the ``/Parent`` of a field
+      listed in the ``/AcroForm`` dictionary's ``/Fields`` array unless that parent lists the field
+      among its ``/Kids``. Fields in ``/Fields`` are top-level fields, so such a ``/Parent`` is
+      invalid, and following it took part of the field's fully qualified name and inherited values
+      from a field that isn't its parent.
+
+    - When checking linearization of a linearized file with no pages, report the file as damaged
+      instead of failing with an internal error.
+
+    - With a deterministic ID, propagate a write error from an output pipeline whose ``finish()``
+      also throws instead of calling ``std::terminate`` while unwinding.
+
+  - Other Changes
+
+    - Some progress has been made in the source tree toward placing AI scaffolding and standard
+      files common to GitHub Open Source projects. Effort will continue in this direction to make
+      qpdf safer for AI contribution. An AI policy is forthcoming, but for now, know that qpdf
+      maintainers are meticulous about reviewing AI code. We also know that people often keep local
+      forks of qpdf for their own use. We want to make it as safe as possible for people who use AI
+      to modify qpdf to do so without breaking anything, and we want to make it more likely that
+      AI-based contributions are useful to the project. We expect to continue to iterate.
+
+    - In JSON output, report ``none`` rather than ``RC4`` for ``streammethod`` and ``stringmethod``
+      when a file with ``/V=4`` or later uses the ``/Identity`` crypt filter, matching
+      :qpdf:ref:`--show-encryption`.
+
+12.4.3: December 5, 2026
+  - Installation Changes
+
+    - The Windows installers now install to an unversioned directory (``qpdf`` rather than
+      ``qpdf x.y.z``) and uninstall any previous version first, so upgrading replaces the existing
+      installation instead of installing alongside it, and a ``PATH`` entry for qpdf's ``bin``
+      directory remains valid across upgrades. Installations of earlier versions are not detected
+      and must be uninstalled separately. To keep multiple versions, use the zip distribution.
+
+    - The Windows installers accept ``/ADD_TO_PATH=user`` or ``/ADD_TO_PATH=all`` to add qpdf's
+      ``bin`` directory to the current user's or the system ``PATH``. This is mainly useful for
+      silent installs (``/S``), such as those done by winget, which skip the page where this option
+      is normally chosen and previously never modified ``PATH``.
+
+  - Enhancements
+
+    - Honor the ``SOURCE_DATE_EPOCH`` environment variable. When it is set, qpdf uses it in place
+      of the current time and generates a deterministic ID for unencrypted output. See
+      :ref:`source-date-epoch`.
+
+  - Bug fixes
+
+    - Read 32-bit linearization hint offsets as unsigned
+
+    - Bound shared object counts in linearization hint tables by the number of objects in the
+      file, preventing memory exhaustion when checking or showing linearization of a crafted file.
+      This fixes a security vulnerability (GHSA-248r-xqc3-9538, CVE-2026-147285).
+
+    - Reject PNG predictor parameters whose row size is the maximum 32-bit value, preventing a heap
+      buffer overflow when decoding a crafted stream. This bug was introduced in 12.4.0. This fixes
+      a security vulnerability (GHSA-xx67-gh88-599v).
+
+    - ``fix-qdf``: Don't lose object streams that were not written by qpdf in QDF style
+
+    - Fix regression: counting duplicated dictionary keys as token errors could cause complete loss
+      of some PDF dictionaries. This bug was introduced in 12.4.0.
+
+    - Preserve existing Flate-compressed streams when ``/Filter`` is a one-element array, just as
+      when it is a name.
+
+    - Speed up page selection with :qpdf:ref:`--pages` when the primary input has many pages.
+
+    - Normalize leading plus signs and signed leading zeros in PDF real numbers when writing JSON,
+      preserving decimal precision and producing valid JSON numeric syntax.
+
+    - Produce valid UTF-8 in JSON output for names containing byte sequences that encode UTF-16
+      surrogates or values above U+10FFFF, and for strings with an explicit UTF-8 marker whose
+      remaining bytes are not valid UTF-8. Such names are written in ``n:/pdf-syntax`` form, and
+      such strings are treated like other binary strings.
+
+    - Fix parsing of reals in locales that use `,` as the decimal separator.
+
+    - Fix a replacement made with ``QPDF::replaceObject``, including through
+      :qpdf:ref:`--update-from-json`, being silently lost when the replaced object was stored in an
+      object stream that qpdf had not read yet. Reading that object stream later, for example to
+      get another object stored in it while writing, put the original object back. The same change
+      prevents a use-after-free in a crafted file where reading one object stream causes another
+      object stream to replace an object that is still in use. This fixes a security vulnerability
+      (GHSA-8gqx-h23j-2xx8), identified as such after the release.
+
+    - Include many small, contributed fixes for various edge cases.
+
+12.4.2: September 26, 2026
+  - Enhancements
+
+    - Improve validation of object ids and generation numbers when reading special objects (such as
+      xref or hint streams) and during reconstruction of damaged files.
+
+    - In --show-linearization, including a listing of all the object numbers that qpdf would assign
+      to each part. Implementation of linearization is inconsistent across tools, so unless qpdf
+      linearized the file, the computed part assignments are not likely to match what's actually in
+      the file.
+
+    - Radically decrease memory usage and improve performance when linearizing certain types of
+      files.
+
+  - Bug fixes
+
+    - Fix some very old, latent linearization bugs. **These will change linearization output for
+      some files**.
+
+      - Previous versions of qpdf incorrectly determined whether an object was *shared*. The correct
+        behavior based on the specification and for correct performance is that an object is shared
+        if it is accessed by more than one *page*. qpdf was treating it as shared if it was reachable
+        from more than one starting point including non-page objects. This would cause objects that
+        were referenced by both page and non-page objects to be placed in part 9, at the end of the
+        file, rather than in the appropriate part based on which pages accessed the object. In
+        practice, it is rare for objects to be accessed by both page and non-page objects, so this
+        won't affect the output of most files.
+
+      - In some cases, the ``Pages`` tree was treated as a shared object and placed earlier in the
+        file than necessary. This was harmless, but incorrect, and it was fixed as a side effect of
+        the performance improvements.
+
+      - If items in the ``Outlines`` dictionary are referenced by pages, the outlines hint table will
+        be absent, and the outlines will appear in the groups of page objects, regardless of the
+        document's page mode.
+
+    - Reject trailing characters in bounded numeric command-line option values instead of silently
+      accepting their numeric prefixes. This is technically a breaking change, but if you were
+      relying on qpdf's behavior of accepting malformed arguments, it's better to fix that.
+
+    - Report a file whose only line is a PDF header as damaged instead of failing with a
+      system error. Reading a line whose end-of-line run reaches the end of the file left the
+      input source one byte before the start of that line, which at offset 0 is a seek to -1.
+
+  - Build changes
+
+    - Create binary release for additional platforms:
+
+      - Windows arm64
+
+      - Linux aarch64 (arm64) AppImage
+
+      - Linux aarch64 (arm64) stand-alone binaries
+
+      - macOS stand-alone binaries (Apple silicon and Intel). These are not signed with an Apple
+        Developer ID or notarized, so you will have to remove Apple's quarantine attribute as
+        described in the `top-level README.md`_ in the source distribution.
+
+    - Add cmake flags ``STATIC_JPEG`` and ``STATIC_OPENSSL`` which link jpeg and openssl statically.
+      This is to make it easier to create binary distributions without dependencies on libraries
+      that are less likely to be present on the system. On some platforms, the static libraries will
+      have to be built with position-independent code, so this may not work seamlessly in all
+      environment. It is used to create the macOS binaries included in qpdf releases.
+
+    - Add cmake flag ``STATIC_EXTRA_LIBS`` to pass additional static libraries when linking qpdf.
+      This is useful if you are trying to link statically with libraries that are not automatically
+      detected as dependencies.
+
+12.4.1: August 27, 2026
+  - Bug fixes
+
+    - Avoid generating JSON with leading zeroes when converting real numbers.
+
+    - Detect and warn in check linearization when the xref stream reports the object containing a
+      compressed object to itself be a compressed object. This fixes a security vulnerability
+      (GHSA-32m2-2vwh-qvhw) that could cause infinite recursion or an infinite loop.
+
+  - Enhancements
+
+    - Improve uniformity and accuracy of progress reporting when writing linearized files and
+      files with lots of object streams.
+
+12.4.0: August 9, 2026
+  - Bug fixes
+
+    - Fix error message when :qpdf:ref:`--check` encounters a file without any pages.
+
+    - In ``QPDFAcroFormDocumentHelper::fixCopiedAnnotations`` remove non-array and empty
+      ``/Annots`` entries from copied pages as well as non-dictionary annotations. Fixes a bug
+      that could cause qpdf to throw a logic error when error when copying pages with damaged
+      annotations.
+
+    - Fix failure in QPDFWriter when trailer ``/ID`` entries are invalid.
+
+    - Limit the effect of ``QPDF::setMaxWarnings`` to the initial loading of the PDF file.
+      Any exceptions thrown as a result of the warning limit being exceeded indicate that
+      the file is too damaged to be processed. Throwing the exception after the file is loaded
+      risks that it would be treated like other exceptions that permit further processing.
+
+    - In ``QPDFPageObjectHelper::getMatrixForTransformations`` handle ``/Rotation`` entries
+      that are less than 0 or greater than 360 correctly. Previously they were treated as 0.
+
+  - Security and robustness
+
+    - To reduce the risk of excessive recursion and stack overflows when processing damaged or
+      malicious PDF files, qpdf now enforces conservative limits on the depth of direct objects
+      that may be created using ``QPDFObjectHandle::makeDirect``.
+
+    - To reduce the risk of excessive recursion and stack overflows when processing damaged or
+      malicious PDF files, qpdf now enforces conservative limits on the depth of the pages tree.
+
+    - Detect some duplicate entries in the AcroForm field hierarchy earlier in order to avoid very
+      large runtimes in specially constructed invalid PDF files.
+
+  - Enhancements
+
+    - Rewrite the shell completion functions for zsh and bash. In prior versions
+      of qpdf, the qpdf executable itself was used to provide completion
+      functionality. This was unreliable (didn't work right with spaces in
+      executable name, though there was a workaround), had various bugs when
+      qpdf was wrapped, and was potentially insecure as it could leak sensitive
+      arguments into the environment. The new approach uses ``job.yml`` to
+      autogenerate the completion functions from the same metadata that is used
+      to generate the command-line argument parsing code.
+
+    - :qpdf:ref:`--show-linearization` / ``QPDF::showLinearization`` now attempts to show
+      linearization data even if linearization checks throw an exception. This can be useful for
+      damaged/invalid files.
+
+  - Build changes
+
+    - The new ``REQUIRE_SHELLS`` CMake option causes completion tests to fail if
+      a new enough bash and zsh are not installed. This option is enabled by
+      default in maintainer mode.
+
+    - Windows-specific: `external-libs` is deprecated and is replaced with
+      `vcpkg`. This includes the following changes:
+
+      - Instead of downloading external-libs, you can download and extract the
+        latest zip from
+        <https://github.com/qpdf/qpdf/releases/tag/vcpkg-cache-v1>`__. CMake
+        will automatically use it.
+
+      - The script ``./vcpkg-setup-win`` is available for Windows users who want
+        to use qpdf's vcpkg integration.
 
 12.3.2: January 24, 2026
   - Bug fixes
@@ -31,11 +327,9 @@ more detail.
 12.3.0: January 10, 2026
   - Release changes
 
-    - Starting with version 12.3.0, we use
-      `cosign <https://docs.sigstore.dev/cosign/>`__, rather than GPG,
-      to sign releases. See the top-level README.md for instructions.
-      We will continue to use GPG for the 12.x series. Starting with
-      qpdf version 13, only cosign will be used.
+    - Starting with version 12.3.0, we use `cosign
+      <https://docs.sigstore.dev/cosign/>`__, in addition to GPG, to
+      sign releases. See the top-level README.md for instructions.
 
   - Build changes
 
@@ -132,6 +426,19 @@ more detail.
     - More sanity checks have been added when files with damaged xref tables
       are recovered.
 
+    - Security and robustness
+
+      - To reduce the risk of excessive recursion and stack overflows when
+        processing damaged or malicious PDF files, qpdf now enforces
+        reasonable limits on nesting and the depth of direct objects that may
+        be created while repairing or recovering documents. These safeguards
+        prevent specially crafted inputs from triggering deep recursion in
+        object-creation routines and causing crashes. The limits are chosen to
+        be conservative by default to avoid breaking legitimate files; they
+        can be adjusted using the new global limits API (see
+        :ref:`global-options`) or via the :qpdf:ref:`--global` CLI option when
+        necessary.
+
   - Other changes
 
     - There has been significant internal refactoring affecting most parts of
@@ -174,7 +481,7 @@ more detail.
       - QPDF::compute_encryption_key
 
       - All QPDF::EncryptionData methods. These methods are not exported in the
-        shared library and are only useable in statically linked programs.
+        shared library and are only usable in statically linked programs.
 
 .. [#inspect] not in :ref:`inspection-mode`
 
@@ -278,7 +585,7 @@ more detail.
     - The file ``.idea/cmake.xml`` has been removed. Instead of
       shipping with some CMake profiles in the CLion-specific
       configuration, we now include a ``CMakePresets.json``. There is
-      information about using it in ``README-maintainer.md``. For
+      information about using it in ``README-contributor.md``. For
       most users, running ``cmake`` in the normal way is fine.
       Suggestions are welcome. None of the official builds use cmake
       presets at the time of initial introduction.
@@ -294,8 +601,6 @@ more detail.
 
     - There has been some refactoring of QPDFWriter including how object
       streams are written with some performance improvement.
-
-.. cSpell:ignore substract
 
 .. _r12-0-0:
 
@@ -629,7 +934,7 @@ more detail.
       alternative ``zlib`` implementation. There are no dependencies
       anywhere in the qpdf test suite on any particular ``zlib``
       output. Consult the ``ZLIB COMPATIBILITY`` section of
-      ``README-maintainer.md`` for a detailed explanation of how to
+      ``README-contributor.md`` for a detailed explanation of how to
       maintain this.
 
     - The official Windows installers now offers to modify ``PATH``

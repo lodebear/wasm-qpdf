@@ -19,8 +19,7 @@
 // /Pages and /Page) and deal with duplicate pages, it's just as complex and less efficient than
 // what's here. So, in spite of the fact that a const reference is returned, the current code is
 // fine and does not need to be replaced. A partial implementation of QPDFPagesTree is in github in
-// attic in case there is ever a reason to resurrect it. There are additional notes in
-// README-maintainer, which also refers to this comment.
+// attic in case there is ever a reason to resurrect it.
 
 // The goal of this code is to ensure that the all_pages vector, which users may have a reference
 // to, and the pageobj_to_pages_pos map, which users will not have access to, remain consistent
@@ -86,7 +85,7 @@ Pages::cache()
                 qpdf_e_pages, m->file->getName(), "", 0, "root of pages tree has no /Kids array");
         }
         try {
-            getAllPagesInternal(pages, visited, seen, false, false);
+            getAllPagesInternal(pages, 0, visited, seen, false, false);
         } catch (...) {
             all_pages.clear();
             invalid_page_found = false;
@@ -103,11 +102,21 @@ Pages::cache()
 void
 Pages::getAllPagesInternal(
     QPDFObjectHandle cur_node,
+    uint32_t level,
     QPDFObjGen::set& visited,
     QPDFObjGen::set& seen,
     bool media_box,
     bool resources)
 {
+    static uint32_t constexpr max_level = 100;
+    if (++level > max_level) {
+        throw QPDFExc(
+            qpdf_e_pages,
+            m->file->getName(),
+            "object " + cur_node.getObjGen().unparse(' '),
+            0,
+            "/Pages structure too deeply nested (getAllPages)");
+    }
     if (!visited.add(cur_node)) {
         throw QPDFExc(
             qpdf_e_pages,
@@ -156,7 +165,7 @@ Pages::getAllPagesInternal(
             ++errors;
         }
         if (kid.hasKey("/Kids")) {
-            getAllPagesInternal(kid, visited, seen, media_box, resources);
+            getAllPagesInternal(kid, level, visited, seen, media_box, resources);
         } else {
             if (!media_box && !kid.getKey("/MediaBox").isRectangle()) {
                 kid.warn(
